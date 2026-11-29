@@ -20,8 +20,13 @@
 typedef struct Config {
   double h;
   double delta;
-  double min_providers;
+  int min_providers;
   double min_scale;
+  int confirm_steps; // if below, flagged to held
+  int L;             // clean steps to go from flagged to active
+  int K;             // held to dropped
+  double q;          // market-event fraction
+  double cap;        // aggregate cap
 } Config;
 
 enum class ProvState { Active, Flagged, Held, Dropped };
@@ -55,7 +60,7 @@ public:
   void reset() override;
 };
 
-struct Quote {
+typedef struct Quote {
   int provider; // dense id 0...N-1
   int64_t t;    // step index
   double total_price;
@@ -64,7 +69,7 @@ struct Quote {
   Terms terms;
 } Quote;
 
-struct ProviderObs {
+typedef struct ProviderObs {
   int provider;
   double price;         // $/GPU-hour, baseline
   int records;          // count this step
@@ -174,11 +179,89 @@ std::vector<double> residuals(std::vector<ProviderObs> &panel, double center,
   return vec;
 }
 
-int process_step(int64_t t, char *records, State state, const Config &cfg) {
+std::vector<int> update(State &state, std::vector<double> z) {
+  // Detector update
+  std::vector<int> alarms;
+  for (int i = 0; i < state.det.size(); ++i) {
+    bool alarm = state.det[i].update(z[i]);
+    if (alarm) {
+      alarms.push_back(i);
+    } else if (state.status[i] == ProvState::Active) {
+      state.steps_in[i]++;
+      state.clean[i]++;
+      state.last_good[i]++;
+    }
+  }
+
+  return alarms;
+}
+
+// Probably need human oversight to manually consider moving a flagged status
+// to held and then to dropped unless we instead just iterate s.t. after
+// something is flagged twice consecutively, it is then held -> dropped;
+void flag_providers(std::vector<int> &alarms, State &state, Config &cfg) {
+  for (auto i : alarms) {
+    if (state.status[i] == ProvState::Flagged) {
+      if (++state.steps_in[i] >= cfg.confirm_steps) {
+        state.steps_in[i] = 0;
+        state.status[i] = ProvState::Held;
+      }
+    } else if (state.status[i] == ProvState::Active) {
+      state.status[i] = ProvState::Flagged;
+      state.steps_in[i] = 0;
+    } else if (state.status[i] == ProvState::Held) {
+      if (++state.steps_in[i] >= cfg.K) {
+        state.steps_in[i] = 0;
+        state.status[i] = ProvState::Dropped;
+      }
+    }
+  }
+}
+
+// Fix adjusting state for providers that were marked flagged but
+// were just really affected by market event
+// Still have to consider how to tackle pre-existing flagged providers
+// beforehand that now face a market event
+void reset_detector(std::vector<int> &alarms, State &state, Config &cfg) {
+  for (auto i : alarms) {
+    if (state.status[i] == ProvState::Active) {
+      state.steps_in[i]++;
+      state.clean[i]++;
+      state.last_good[i]++;
+    }
+  }
+}
+
+// Need to allow for held providers using last_good for up to K steps, otherwise
+// leaving them out after those steps
+// should also do a check for if counter >= 1/c
+double aggregate(const std::vector<ProviderObs> &panel, const State &state) {
+  double i = 0;
+  int counter = 0;
+  for (auto j = 0; j < panel.size(); ++j) {
+    if (state.status[j] == ProvState::Active ||
+        state.status[j] == ProvState::Flagged) {
+      counter++;
+    }
+  }
+  for (auto j = 0; j < panel.size(); ++j) {
+    if (state.status[j] == ProvState::Active ||
+        state.status[j] == ProvState::Flagged) {
+      i += (1 / counter) * panel[j].price;
+    }
+  }
+
+  return std::exp(i);
+}
+
+// For now, we return purely the index and when returned, we can see the state
+// struct from the argument to see how each provider may be flagged, and other
+// info like t
+double process_step(int64_t t, char *records, State &state, const Config &cfg) {
   std::vector<Quote> vec = ingest(t, records);
 
   // Define N outside
-  int N = 10;
+  int N = state.det.size();
   auto panel_table = panel(vec, N);
 
   // Check if we're under config.min_providers here to see if we should
@@ -195,14 +278,21 @@ int process_step(int64_t t, char *records, State state, const Config &cfg) {
   // Residuals
   std::vector<double> z = residuals(panel_table, center, scale, N);
 
-  // Might instantiate cusum from outside and call it per step so here
-  for (const auto &val : z) {
-    cusum::update(val);
+  // Run CUSUM update
+  std::vector<int> alarms = update(state, z);
+
+  // Market Event or Provider Issue
+  if (alarms.size() < cfg.q * N) {
+    flag_providers(alarms, state, cfg);
+  } else {
+    reset_detector(alarms, state, cfg);
   }
+
+  double index = aggregate(panel_table, state);
+  return index;
 }
 
 int main() {
-  Config TwoSidedCusum cusum(0, 0);
   std::cout << "Hello World\n";
   return 0;
 }
