@@ -1,6 +1,8 @@
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <vector>
 
 // Starting off with psuedo-code for Index Integrity Checking function before
